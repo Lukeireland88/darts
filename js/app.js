@@ -4,6 +4,7 @@ import * as E from './engine.js';
 import { parseEntry } from './parse.js';
 import { createBoard } from './board.js';
 import { createVoice, voiceSupported } from './voice.js';
+import { createUtterance } from './utterance.js';
 
 const STORE = 'darts-scorer:v1';
 const MAX_PLAYERS = 8;
@@ -190,7 +191,7 @@ function startMatch(config) {
 
 // ---------- screens ----------
 function showSetup() {
-  voice.stop();
+  stopVoice();
   hideToast();
   closeModal();
   $('game').hidden = true;
@@ -222,6 +223,7 @@ function showGame() {
 function submit(e, { quiet = false } = {}) {
   const err = E.validate(state, e);
   if (err) { if (!quiet) toast(err, 'bust'); return err; }
+  dropHeld();
   const before = state.turn;
   store.match.events.push(e);
   state = E.replay(store.match);
@@ -239,6 +241,7 @@ const throwDart = (d) => submit({ type: 'dart', n: d.n, m: d.m });
 
 function undo() {
   if (!store.match.events.length) return;
+  dropHeld();
   store.match.events.pop();
   state = E.replay(store.match);
   store.match.acked = Math.min(store.match.acked, state.legsPlayed);
@@ -270,6 +273,19 @@ function recordResult() {
     ...store.results.filter((r) => r.id !== store.match.id)].slice(0, 10);
 }
 
+/** How many of these darts would be played before the visit ends. */
+function playable(darts) {
+  const left = Math.min(darts.length, E.dartsLeft(state));
+  const events = store.match.events.slice();
+  for (let k = 0; k < left; k++) {
+    events.push({ type: 'dart', n: darts[k].n, m: darts[k].m });
+    const next = E.replay({ config: store.match.config, events });
+    if (visitEnded(state, next)) return { used: k + 1, ended: true };
+  }
+  return { used: left, ended: false };
+}
+const visitEnded = (a, b) => b.over || b.turn !== a.turn || b.legsPlayed !== a.legsPlayed || !b.visit.length;
+
 /** Applies parsed input from typing or speech. Returns an error string or null. */
 function applyParsed(r) {
   if (r.type === 'error') return r.message;
@@ -292,11 +308,13 @@ function applyParsed(r) {
   const left = E.dartsLeft(state);
   if (r.darts.length > left) return `Only ${left} dart${left > 1 ? 's' : ''} left in this visit.`;
   for (const d of r.darts) { const err = E.validate(state, { type: 'dart', ...d }); if (err) return err; }
-  const turn = state.turn, legs = state.legsPlayed;
+  const before = state;
   for (const d of r.darts) {
     submit({ type: 'dart', n: d.n, m: d.m }, { quiet: true });
-    if (state.over || state.turn !== turn || state.legsPlayed !== legs || !state.visit.length) break;
+    if (visitEnded(before, state)) return null;
   }
+  // "20, double 10, game shot": the darts decide, so a checkout call adds nothing.
+  if (r.then === 'skip' || r.then === 'bust') return applyParsed({ type: 'command', command: r.then });
   return null;
 }
 
@@ -505,37 +523,84 @@ const voiceMode = () => (state.cfg.game === 'x01' && !state.visit.length ? 'tota
 
 function describeParsed(r) {
   if (r.type === 'visit') return `Visit total ${r.total}`;
-  if (r.type === 'darts') return r.darts.map(longLabel).join(', ') + (state.cfg.game === 'x01' ? ` (${r.darts.reduce((a, d) => a + value(d), 0)})` : '');
+  if (r.type === 'darts') {
+    const tail = r.then === 'skip' ? ', end turn' : r.then === 'bust' ? ', bust' : '';
+    return r.darts.map(longLabel).join(', ') + (state.cfg.game === 'x01' ? ` (${r.darts.reduce((a, d) => a + value(d), 0)})` : '') + tail;
+  }
   return { undo: 'Undo', bust: 'Bust', checkout: 'Checkout', skip: 'End turn' }[r.command];
 }
 
+/** Scores a spoken entry. Returns true when it ended the visit. */
 function commitVoice(r) {
   pending = null;
-  const text = describeParsed(r);
-  const err = applyParsed(r);
-  voiceMsg = { ...voiceMsg, result: err ? '' : text, error: err || '' };
+  const before = state;
+  let entry = r, note = '';
+  if (r.type === 'darts' && !state.over) {
+    const { used, ended } = playable(r.darts);
+    const extra = r.darts.slice(used);
+    entry = { type: 'darts', darts: r.darts.slice(0, used), then: ended ? undefined : r.then };
+    if (extra.length) note = `Ignored ${extra.map(longLabel).join(', ')}: the visit was over.`;
+  }
+  const text = describeParsed(entry);
+  const err = applyParsed(entry);
+  voiceMsg = { heard: voiceMsg.heard, result: err ? '' : text, note: err ? '' : note, error: err || '' };
+  renderVoice();
+  return !err && r.command !== 'undo' && state !== before && visitEnded(before, state);
+}
+
+const utterance = createUtterance({
+  context: () => ({ mode: voiceMode(), key: state, complete: (darts) => state.over || playable(darts).ended }),
+  active: () => voice.listening,
+  onWait: ({ heard, r }) => {
+    voiceMsg = { heard, result: '', error: '', wait: r.type === 'error' ? 'Keep going…' : `${describeParsed(r)}…` };
+    renderVoice();
+  },
+  onIgnored: ({ heard }) => {
+    voiceMsg = { ...voiceMsg, note: `Ignored “${heard}”: the turn has just passed. Say it again for ${E.current(state).name}.` };
+    renderVoice();
+  },
+  onDone: ({ heard, r }) => {
+    if (!voice.handsFree) voice.stop();
+    voiceMsg = { heard, result: '', error: '' };
+    if (r.type === 'error') { voiceMsg.error = `${r.message} Try again.`; renderVoice(); return false; }
+    if (store.prefs.confirm && r.command !== 'undo') {
+      pending = r;
+      renderVoice();
+      return r.type === 'visit' || (r.type === 'darts' && (playable(r.darts).ended || r.then === 'skip' || r.then === 'bust'));
+    }
+    return commitVoice(r);
+  },
+});
+
+// A change made by hand makes half-heard speech stale.
+function dropHeld() {
+  if (!utterance.waiting) return;
+  utterance.cancel();
+  voiceMsg = { heard: '', result: '', error: '' };
+  if (!voice.handsFree) voice.stop();
   renderVoice();
 }
 
 const voice = createVoice({
   onState: () => renderVoice(),
-  onInterim: (t) => { voiceMsg = { heard: t, result: '', error: '' }; const h = $('heard'); if (h) h.textContent = `“${t}”`; },
+  onInterim: (t) => {
+    utterance.interim();
+    const held = utterance.heard;
+    const h = $('heard');
+    if (h) h.textContent = `“${held ? `${held} ${t}` : t}”`;
+  },
   onError: (msg) => { voiceMsg = { heard: '', result: '', error: msg }; renderVoice(); },
-  onFinal: (alts) => {
-    if (!alts.length) return;
-    let heard = alts[0];
-    let r = parseEntry(heard, voiceMode());
-    for (const a of alts.slice(1)) {
-      if (r.type !== 'error') break;
-      const alt = parseEntry(a, voiceMode());
-      if (alt.type !== 'error') { r = alt; heard = a; }
-    }
-    voiceMsg = { heard, result: '', error: '' };
-    if (r.type === 'error') { voiceMsg.error = `${r.message} Try again.`; renderVoice(); return; }
-    if (store.prefs.confirm && r.command !== 'undo') { pending = r; renderVoice(); return; }
-    commitVoice(r);
+  onFinal: (alts) => utterance.add(alts),
+  onPause: (final) => {
+    if (final) { utterance.flush(); return false; }
+    return utterance.waiting;
   },
 });
+
+function stopVoice() {
+  utterance.cancel();
+  voice.stop();
+}
 
 function renderVoice() {
   const el = $('panel-voice');
@@ -554,11 +619,13 @@ function renderVoice() {
     <div class="heard-box" aria-live="polite">
       <p id="heard">${voiceMsg.heard ? `“${esc(voiceMsg.heard)}”` : ''}</p>
       ${voiceMsg.result ? `<p class="ok">✓ ${esc(voiceMsg.result)}</p>` : ''}
+      ${voiceMsg.wait ? `<p class="pend">${esc(voiceMsg.wait)}</p>` : ''}
+      ${voiceMsg.note ? `<p class="note">${esc(voiceMsg.note)}</p>` : ''}
       ${voiceMsg.error ? `<p class="bad">${esc(voiceMsg.error)}</p>` : ''}
       ${pending ? `<p class="pend">${esc(describeParsed(pending))}?</p><div class="row-btns center"><button class="btn primary" data-action="voice-ok">Score it</button><button class="btn" data-action="voice-no">Discard</button></div>` : ''}
     </div>
     ${voiceMsg.error && !voiceMsg.heard ? fallback : ''}
-    <p class="hint center">Try ${x01 ? '“one eighty”, “sixty”, “treble 20”, “double top”, “bullseye”, “no score”, “bust”, “game shot”' : '“treble 20”, “double 5”, “single 12”, “miss”, “next”'} or “undo”.${x01 ? '<br>A plain number at the start of a visit counts as the total. Say “single 20” for one dart.' : ''}</p>
+    <p class="hint center">Say up to three darts in one go, like “double 20, treble 4, 4”.<br>Try ${x01 ? '“one eighty”, “sixty”, “double top”, “bullseye”, “miss”, “no score”, “bust”, “game shot”' : '“treble 20”, “double 5”, “single 12”, “miss”, “next”'} or “undo”.${x01 ? '<br>One plain number at the start of a visit counts as the total. Several, like “20, 5, 1”, count as separate darts. Say “single 20” for one dart.' : ''}</p>
     <label class="toggle"><span><b>Hands-free</b><small>Keep listening between scores</small></span><input type="checkbox" data-pref="handsFree" ${store.prefs.handsFree ? 'checked' : ''}><i></i></label>
     <label class="toggle"><span><b>Check before scoring</b><small>Confirm each spoken score</small></span><input type="checkbox" data-pref="confirm" ${store.prefs.confirm ? 'checked' : ''}><i></i></label>`;
 }
@@ -567,7 +634,7 @@ $('panel-voice').addEventListener('change', (ev) => {
   if (!k) return;
   store.prefs[k] = ev.target.checked;
   save();
-  if (k === 'handsFree' && voice.listening) { voice.stop(); voice.start(store.prefs.handsFree); }
+  if (k === 'handsFree' && voice.listening) { utterance.flush(); stopVoice(); voice.start(store.prefs.handsFree); renderVoice(); }
 });
 
 // ---------- modals ----------
@@ -619,7 +686,7 @@ document.addEventListener('click', (ev) => {
   const b = ev.target.closest('button');
   if (!b || $('setup').contains(b)) return;
   if (b.dataset.mode) {
-    if (b.dataset.mode !== 'voice') voice.stop();
+    if (b.dataset.mode !== 'voice') stopVoice();
     store.prefs.mode = b.dataset.mode; save(); renderMode();
     if (b.dataset.mode === 'type' && !touch) input.focus();
     return;
@@ -643,8 +710,8 @@ document.addEventListener('click', (ev) => {
     case 'stats': openModal(`<h2>Match stats</h2>${statsTable()}<div class="modal-actions"><button class="btn primary" data-action="close">Close</button></div>`, 'stats'); break;
     case 'rules': openModal(`<h2>${E.GAMES[state.cfg.game].name} rules</h2><ul class="rule-list">${RULES[state.cfg.game].map((r) => `<li>${r}</li>`).join('')}</ul><div class="modal-actions"><button class="btn primary" data-action="close">Got it</button></div>`, 'rules'); break;
     case 'mic':
-      if (voice.listening) voice.stop();
-      else { voiceMsg = { heard: '', result: '', error: '' }; pending = null; voice.start(store.prefs.handsFree); renderVoice(); }
+      if (voice.listening) { utterance.flush(); stopVoice(); }
+      else { voiceMsg = { heard: '', result: '', error: '' }; pending = null; utterance.cancel(); voice.start(store.prefs.handsFree); renderVoice(); }
       break;
     case 'voice-ok': if (pending) commitVoice(pending); break;
     case 'voice-no': pending = null; voiceMsg = { heard: '', result: '', error: '' }; renderVoice(); break;
