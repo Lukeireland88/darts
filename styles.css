@@ -246,6 +246,7 @@ input:focus { border-color: var(--gold); outline: none; box-shadow: 0 0 0 3px #f
 #heard:empty { display: none; }
 .ok { color: var(--green); font-weight: 600; }
 .bad { color: #ff9a92; }
+.note { color: var(--gold2); font-size: 14px; }
 .pend { font-size: 18px; font-weight: 700; color: var(--gold2); }
 .voice-off { padding: 8px 0 12px; max-width: 420px; }
 .voice-off svg { width: 44px; height: 44px; color: var(--muted); margin-bottom: 8px; }

@@ -5,7 +5,7 @@
 // The cached copy is used only when the network fails or is too slow.
 // Add new app files to PRECACHE so they are stored on the very first visit.
 
-const CACHE = 'oche-darts-v1';
+const CACHE = 'oche-darts-v2';
 const TIMEOUT_MS = 3000;
 const PRECACHE = [
   './',
@@ -22,6 +22,7 @@ const PRECACHE = [
   'js/darts.js',
   'js/engine.js',
   'js/parse.js',
+  'js/utterance.js',
   'js/voice.js',
 ];
 
